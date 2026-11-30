@@ -26,8 +26,9 @@ const port = process.env.PORT || 5000;
 
 
 //  ------------  middleware ------------
+app.set('trust proxy', true); // so req.protocol is https behind Vercel's proxy
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '4mb' })); // room for base64 images (Vercel caps bodies at 4.5 MB)
 const verifyJwt = (req, res, next) => {
     const headerInfo = req.headers.authorization;
     if (!headerInfo) {
@@ -62,6 +63,10 @@ const mobileCollections = db.collection('mobile_collections');
 const orderCollections = db.collection('order_collections');
 const wiselistCollection = db.collection('wiselist_collections');
 const paymentCollection = db.collection('payment_collections');
+const imageCollection = db.collection('images');
+
+// Demo mode completes payments without Stripe (no valid Stripe key, or PAYMENT_MODE=demo)
+const paymentMode = (process.env.PAYMENT_MODE || (process.env.Stripe_Secret ? 'stripe' : 'demo')).toLowerCase();
 
 // Emails listed in ADMIN_EMAILS (comma separated) are treated as admins
 const adminEmails = (process.env.ADMIN_EMAILS || '')
@@ -125,10 +130,62 @@ app.get('/health', async (req, res) => {
     }
 })
 
+// Issues our JWT only to someone who proves they are signed in to Firebase as that email.
+// The client sends its Firebase ID token; Google's Identity Toolkit tells us whose it is.
+const firebaseApiKey = process.env.FIREBASE_API_KEY;
+const emailFromFirebaseToken = async idToken => {
+    const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${firebaseApiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.users?.[0]?.email?.toLowerCase() || null;
+}
 app.get('/jwt', async (req, res) => {
     const email = req.query.email;
+    if (!email) return res.status(400).send({ message: "email is required" });
+    if (firebaseApiKey) {
+        const idToken = (req.headers.authorization || '').split(' ')[1];
+        const verifiedEmail = idToken && await emailFromFirebaseToken(idToken);
+        if (!verifiedEmail || verifiedEmail !== String(email).toLowerCase()) {
+            return res.status(401).send({ message: "unauthorized access" });
+        }
+    }
     const token = jwt.sign({ email: email }, process.env.Jwt_Random_Bytes, { expiresIn: '1d' });
     res.send({ token });
+})
+
+
+/*
+____________________________________________________
+
+                    Image section
+
+____________________________________________________
+*/
+
+// Stores an uploaded image (sent as a base64 data URL) and returns a public URL for it
+const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+app.post('/images', async (req, res) => {
+    const match = /^data:([a-z/+]+);base64,(.+)$/i.exec(req.body?.image || '');
+    if (!match || !allowedImageTypes.includes(match[1].toLowerCase())) {
+        return res.status(400).send({ message: "Send a JPEG, PNG, WEBP or GIF image as a base64 data URL" });
+    }
+    const data = Buffer.from(match[2], 'base64');
+    if (data.length > 2 * 1024 * 1024) {
+        return res.status(413).send({ message: "Image must be smaller than 2 MB" });
+    }
+    const result = await imageCollection.insertOne({ contentType: match[1].toLowerCase(), data, createdAt: new Date() });
+    res.send({ success: true, url: `${req.protocol}://${req.get('host')}/images/${result.insertedId}` });
+})
+app.get('/images/:id', async (req, res) => {
+    const image = await imageCollection.findOne({ _id: toObjectId(req.params.id) });
+    if (!image) return res.status(404).send({ message: "Image not found" });
+    res.set('Content-Type', image.contentType);
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(image.data.buffer);
 })
 
 
@@ -364,6 +421,9 @@ app.post('/create-payment-intent', async (req, res) => {
     const amount = Math.round(Number(order.price) * 100);
     if (!amount || amount <= 0) {
         return res.status(400).send({ message: "Invalid price" });
+    }
+    if (paymentMode === 'demo') {
+        return res.send({ demo: true, clientSecret: `demo_${new ObjectId()}` });
     }
     const paymentIntent = await stripe.paymentIntents.create({
         amount: amount,
