@@ -4,8 +4,8 @@ REST API for **Mobile Vend**, a second-hand mobile phone marketplace. Built with
 
 | | Link |
 |---|---|
-| 🖥️ Live API | https://server-side-mobile-vend-mashud05052001.vercel.app |
-| 🩺 Health check | https://server-side-mobile-vend-mashud05052001.vercel.app/health |
+| 🖥️ Live API | https://server-side-mobile-vend.vercel.app |
+| 🩺 Health check | https://server-side-mobile-vend.vercel.app/health |
 | 🌐 Client repository | https://github.com/Mashud05052001/Mobile_resale_client_side |
 | 🌐 Live website | https://mashud05052001.github.io/Mobile_resale_client_side/ |
 
