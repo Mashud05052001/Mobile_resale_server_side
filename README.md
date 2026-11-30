@@ -18,6 +18,8 @@ REST API for **Mobile Vend**, a second-hand mobile phone marketplace. Built with
 - Phone listings: add, delete, promote (advertise), report
 - Orders (bookings), wishlist and Stripe payments
 - Admin tools: list and delete buyers and sellers, verify sellers, handle reported items
+- Image uploads stored in MongoDB and served from `/images/:id`
+- Demo payment mode for testing without Stripe
 - Every error returns JSON (`{ "message": "..." }`) instead of crashing the server
 
 ## Tech stack
@@ -34,7 +36,9 @@ Create a `.env` file (or set these in **Vercel → Project → Settings → Envi
 |---|---|---|
 | `MONGODB_URI` | ✅ | Full MongoDB connection string, e.g. `mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority` |
 | `Jwt_Random_Bytes` | ✅ | Secret used to sign JWTs (any long random string) |
-| `Stripe_Secret` | ✅ for payments | Stripe secret key (`sk_test_...`) |
+| `Stripe_Secret` | for real payments | Stripe secret key (`sk_test_...`) |
+| `PAYMENT_MODE` | optional | `demo` completes payments without Stripe (default when `Stripe_Secret` is unset); `stripe` uses Stripe |
+| `FIREBASE_API_KEY` | recommended | The Firebase web API key. When set, `/jwt` only issues a token to a caller who sends a valid Firebase ID token for that email |
 | `ADMIN_EMAILS` | optional | Comma-separated emails that get admin rights, e.g. `you@gmail.com` |
 | `DB_NAME` | optional | Database name (default `mobile_vend`) |
 
@@ -66,7 +70,9 @@ The server runs on http://localhost:5000.
 |---|---|---|
 | GET | `/` | Server status text |
 | GET | `/health` | Server and database status |
-| GET | `/jwt?email=` | Issue a JWT for a user |
+| GET | `/jwt?email=` | Issue a JWT (send `Authorization: bearer <Firebase ID token>`) |
+| POST | `/images` | Upload an image: `{ "image": "data:image/jpeg;base64,..." }` (max 2 MB) → `{ url }` |
+| GET | `/images/:id` | Serve an uploaded image |
 | POST | `/users` | Save a new user (ignored if already saved) |
 | GET 🔒 | `/users?email=&joinfrom=` | One user by email and sign-in provider |
 | GET 🔒 | `/users?id=` | One user by id |
@@ -76,15 +82,15 @@ The server runs on http://localhost:5000.
 | GET | `/categories` | All brand categories |
 | GET | `/allPhones` | All phones (`?need=promoteItems`, `?id=<sellerId>`, `?condition=report`) |
 | POST 🔒 | `/allPhones` | Add a phone (seller) |
-| PATCH | `/allPhones?promot=<id>` | Promote a phone |
-| PATCH | `/allPhones?id=<id>` | Report a phone |
+| PATCH 🔒 | `/allPhones?promot=<id>` | Promote a phone (its seller only; not when sold) |
+| PATCH 🔒 | `/allPhones?id=<id>` | Report a phone |
 | DELETE 🔒 | `/allPhones?id=` | Delete a phone (seller or admin) |
 | GET 🔒 | `/getAllPhones?sellerId=` | A seller's sold phones (seller) |
 | GET 🔒 | `/singleCategory/:id` | Phones in a category |
 | GET | `/singlePhone/:id` | One phone |
 | GET / POST / DELETE 🔒 | `/orders` | A user's orders |
 | GET / POST / DELETE 🔒 | `/wiseList` | A user's wishlist |
-| POST | `/create-payment-intent` | Create a Stripe payment intent |
+| POST | `/create-payment-intent` | Create a Stripe payment intent (or a demo one in demo mode) |
 | POST 🔒 | `/payments` | Record a payment and mark the phone sold |
 
 ---
