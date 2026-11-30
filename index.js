@@ -293,6 +293,29 @@ const withSellerStatus = async phones => {
         .map(u => String(u._id)));
     return phones.map(p => ({ ...p, sellerVerified: verified.has(String(p.sellerDbId)) }));
 }
+// With ?page=, returns one page as { items, page, limit, total, hasMore } for infinite scroll.
+// sort: new (default), lth (price low to high), htl (high to low). Prices are stored as strings.
+const sendPhones = async (req, res, query) => {
+    if (req.query.page === undefined) {
+        const result = await mobileCollections.find(query).sort({ _id: -1 }).toArray();
+        return res.send(await withSellerStatus(result));
+    }
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(30, Math.max(1, parseInt(req.query.limit) || 12));
+    const sortBy = { lth: { priceNum: 1, _id: -1 }, htl: { priceNum: -1, _id: -1 } }[req.query.sort] || { _id: -1 };
+    const [items, total] = await Promise.all([
+        mobileCollections.aggregate([
+            { $match: query },
+            { $addFields: { priceNum: { $convert: { input: '$sellingPrice', to: 'double', onError: 0, onNull: 0 } } } },
+            { $sort: sortBy },
+            { $skip: (page - 1) * limit },
+            { $limit: limit },
+            { $project: { priceNum: 0 } },
+        ]).toArray(),
+        mobileCollections.countDocuments(query),
+    ]);
+    res.send({ items: await withSellerStatus(items), page, limit, total, hasMore: page * limit < total });
+}
 app.get('/allPhones', async (req, res) => {
     const userId = req.query.id;
     const condition = req.query.condition;
@@ -301,8 +324,18 @@ app.get('/allPhones', async (req, res) => {
     if (neededItems === "promoteItems") query = { promoteStatus: true, soldStatus: false };
     else if (userId) query = { sellerDbId: userId };
     else if (condition === 'report') query = { report: { $nin: ["0", null] } };
-    const result = await mobileCollections.find(query).sort({ _id: -1 }).toArray();
-    res.send(await withSellerStatus(result));
+    await sendPhones(req, res, query);
+})
+// Numbers for the home page
+app.get('/stats', async (req, res) => {
+    const [phones, sold, sellers, verifiedSellers, brands] = await Promise.all([
+        mobileCollections.countDocuments({}),
+        mobileCollections.countDocuments({ soldStatus: true }),
+        usersCollection.countDocuments({ role: 'seller' }),
+        usersCollection.countDocuments({ role: 'seller', status: 'verified' }),
+        mobileCategories.countDocuments({}),
+    ]);
+    res.send({ phones, available: phones - sold, sold, sellers, verifiedSellers, brands });
 })
 app.get('/getAllPhones', verifyJwt, verifyRole, async (req, res) => {
     if (req?.role !== 'seller') return forbidden(res);
@@ -343,8 +376,7 @@ ____________________________________________________
 
 
 app.get('/singleCategory/:id', verifyJwt, async (req, res) => {
-    const result = await mobileCollections.find({ categoryId: req.params.id }).sort({ _id: -1 }).toArray();
-    res.send(await withSellerStatus(result));
+    await sendPhones(req, res, { categoryId: req.params.id });
 })
 app.get('/singlePhone/:id', async (req, res) => {
     const result = await mobileCollections.findOne({ _id: toObjectId(req.params.id) });
