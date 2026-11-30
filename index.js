@@ -315,6 +315,7 @@ app.patch('/allPhones', verifyJwt, verifyRole, async (req, res) => {
         const seller = await usersCollection.findOne({ email: req.decoded.email, role: 'seller' });
         const phone = await mobileCollections.findOne({ _id: toObjectId(promot) });
         if (!seller || !phone || String(phone.sellerDbId) !== String(seller._id)) return forbidden(res);
+        if (phone.soldStatus) return res.status(400).send({ message: "Sold phones can't be promoted" });
         const result = await mobileCollections.updateOne({ _id: phone._id }, { $set: { promoteStatus: true } })
         return res.send(result);
     }
