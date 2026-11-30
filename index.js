@@ -206,6 +206,8 @@ app.post('/users', async (req, res) => {
     if (isAvailable) {
         return res.send({ message: 'Users Already Added', email });
     }
+    // Accounts listed in ADMIN_EMAILS are stored as admins, not buyers
+    if (adminEmails.includes(String(email).toLowerCase())) userInfo.role = 'admin';
     const result = await usersCollection.insertOne(userInfo);
     res.send({ result, email });
 })
@@ -218,7 +220,7 @@ app.get('/users', verifyJwt, verifyRole, async (req, res) => {
             return res.send(sellers);
         }
         if (req?.role === 'admin' && req?.query?.need === 'buyer') {
-            const buyers = await usersCollection.find({ role: 'buyer' }).toArray();
+            const buyers = await usersCollection.find({ role: 'buyer', email: { $nin: adminEmails } }).toArray();
             return res.send(buyers);
         }
         return forbidden(res);
