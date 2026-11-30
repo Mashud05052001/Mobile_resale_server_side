@@ -11,6 +11,20 @@ REST API for **Mobile Vend**, a second-hand mobile phone marketplace. Built with
 
 ---
 
+## Demo accounts
+
+Password for all: **`MobileVend#2026`** — see the [client README](https://github.com/Mashud05052001/Mobile_resale_client_side#demo-accounts) for details.
+
+| Role | Email |
+|---|---|
+| Admin | `mv.admin@example.com` |
+| Seller | `mv.seller1@example.com`, `mv.seller2@example.com`, `mv.seller3@example.com` |
+| Buyer | `mv.buyer1@example.com`, `mv.buyer2@example.com` |
+
+Payments run in demo mode (`PAYMENT_MODE=demo`): use card `4242 4242 4242 4242`, any future date and any CVC.
+
+---
+
 ## Features
 
 - Users (buyers, sellers, admins) with JWT-protected routes and role checks
