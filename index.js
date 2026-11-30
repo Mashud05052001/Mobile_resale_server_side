@@ -284,36 +284,38 @@ app.post('/allPhones', verifyJwt, verifyRole, async (req, res) => {
     const result = await mobileCollections.insertOne(req.body);
     res.send(result);
 })
+// Adds sellerVerified to each phone with one query, so cards don't each fetch the seller
+const withSellerStatus = async phones => {
+    const ids = [...new Set(phones.map(p => p.sellerDbId).filter(id => ObjectId.isValid(id)))].map(id => new ObjectId(id));
+    const verified = new Set((await usersCollection.find({ _id: { $in: ids }, status: 'verified' }, { projection: { _id: 1 } }).toArray())
+        .map(u => String(u._id)));
+    return phones.map(p => ({ ...p, sellerVerified: verified.has(String(p.sellerDbId)) }));
+}
 app.get('/allPhones', async (req, res) => {
     const userId = req.query.id;
     const condition = req.query.condition;
     const neededItems = req.query.need;
-    if (neededItems === "promoteItems") {
-        const query = { promoteStatus: true, soldStatus: false }
-        const result = await mobileCollections.find(query).toArray();
-        return res.send(result);
-    }
-    if (userId) {
-        const result = await mobileCollections.find({ sellerDbId: userId }).toArray();
-        return res.send(result);
-    }
-    if (condition === 'report') {
-        const result = await mobileCollections.find({ report: { $nin: ["0", null] } }).toArray();
-        return res.send(result);
-    }
-    const result = await mobileCollections.find({}).toArray();
-    res.send(result);
+    let query = {};
+    if (neededItems === "promoteItems") query = { promoteStatus: true, soldStatus: false };
+    else if (userId) query = { sellerDbId: userId };
+    else if (condition === 'report') query = { report: { $nin: ["0", null] } };
+    const result = await mobileCollections.find(query).sort({ _id: -1 }).toArray();
+    res.send(await withSellerStatus(result));
 })
 app.get('/getAllPhones', verifyJwt, verifyRole, async (req, res) => {
     if (req?.role !== 'seller') return forbidden(res);
     const buyers = await mobileCollections.find({ sellerDbId: req.query.sellerId, soldStatus: true }).toArray();
     res.send(buyers);
 })
-app.patch('/allPhones', async (req, res) => {
+app.patch('/allPhones', verifyJwt, verifyRole, async (req, res) => {
     const id = req.query.id;
     const promot = req.query.promot;
     if (promot) {
-        const result = await mobileCollections.updateOne({ _id: toObjectId(promot) }, { $set: { promoteStatus: true } })
+        // Only the seller who listed the phone may promote it
+        const seller = await usersCollection.findOne({ email: req.decoded.email, role: 'seller' });
+        const phone = await mobileCollections.findOne({ _id: toObjectId(promot) });
+        if (!seller || !phone || String(phone.sellerDbId) !== String(seller._id)) return forbidden(res);
+        const result = await mobileCollections.updateOne({ _id: phone._id }, { $set: { promoteStatus: true } })
         return res.send(result);
     }
     const findOneItem = await mobileCollections.findOne({ _id: toObjectId(id) })
@@ -338,8 +340,8 @@ ____________________________________________________
 
 
 app.get('/singleCategory/:id', verifyJwt, async (req, res) => {
-    const result = await mobileCollections.find({ categoryId: req.params.id }).toArray();
-    res.send(result);
+    const result = await mobileCollections.find({ categoryId: req.params.id }).sort({ _id: -1 }).toArray();
+    res.send(await withSellerStatus(result));
 })
 app.get('/singlePhone/:id', async (req, res) => {
     const result = await mobileCollections.findOne({ _id: toObjectId(req.params.id) });
