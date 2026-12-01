@@ -64,6 +64,9 @@ const orderCollections = db.collection('order_collections');
 const wiselistCollection = db.collection('wiselist_collections');
 const paymentCollection = db.collection('payment_collections');
 const imageCollection = db.collection('images');
+// Emails of accounts an admin deleted; they can't sign back in (#17)
+const blockedCollection = db.collection('blocked_users');
+const isBlocked = async email => Boolean(await blockedCollection.findOne({ email: String(email || '').toLowerCase() }));
 
 // Demo mode completes payments without Stripe (no valid Stripe key, or PAYMENT_MODE=demo)
 const paymentMode = (process.env.PAYMENT_MODE || (process.env.Stripe_Secret ? 'stripe' : 'demo')).toLowerCase();
@@ -181,6 +184,7 @@ app.get('/jwt', async (req, res) => {
             return res.status(401).send({ message: "unauthorized access" });
         }
     }
+    if (await isBlocked(email)) return res.status(403).send({ message: "This account has been removed by an admin." });
     const token = jwt.sign({ email: email }, process.env.Jwt_Random_Bytes, { expiresIn: '1d' });
     res.send({ token });
 })
@@ -197,6 +201,12 @@ ____________________________________________________
 // Stores an uploaded image (sent as a base64 data URL) and returns a public URL for it
 const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 app.post('/images', async (req, res) => {
+    // Uploads come from sign-up (Firebase signed in, no JWT yet) and Add Product, so accept a Firebase ID token
+    if (firebaseApiKey) {
+        const idToken = (req.headers.authorization || '').split(' ')[1];
+        const email = idToken && await emailFromFirebaseToken(idToken);
+        if (!email) return res.status(401).send({ message: "Please sign in to upload images" });
+    }
     const match = /^data:([a-z/+]+);base64,(.+)$/i.exec(req.body?.image || '');
     if (!match || !allowedImageTypes.includes(match[1].toLowerCase())) {
         return res.status(400).send({ message: "Send a JPEG, PNG, WEBP or GIF image as a base64 data URL" });
@@ -238,6 +248,7 @@ app.post('/users', async (req, res) => {
             return res.status(401).send({ message: "unauthorized access" });
         }
     }
+    if (await isBlocked(email)) return res.status(403).send({ message: "This account has been removed by an admin." });
     // Only buyer or seller can be chosen; admin comes from ADMIN_EMAILS alone
     userInfo.role = userInfo.role === 'seller' ? 'seller' : 'buyer';
     delete userInfo.status; // "verified" is granted by an admin, never self-assigned
@@ -293,8 +304,26 @@ app.get('/users', verifyJwt, verifyRole, async (req, res) => {
 })
 app.delete('/users', verifyJwt, verifyRole, async (req, res) => {
     if (req?.role !== 'admin') return forbidden(res);
-    const result = await usersCollection.deleteOne({ _id: toObjectId(req.query.id) });
-    res.send(result);
+    const user = await usersCollection.findOne({ _id: toObjectId(req.query.id) });
+    if (!user) return res.status(404).send({ message: "User not found" });
+    if (adminEmails.includes(String(user.email).toLowerCase())) return res.status(400).send({ message: "Admins can't be deleted here" });
+    const id = String(user._id);
+    // Unsold listings go; sold ones stay so buyers keep their purchase history
+    await mobileCollections.deleteMany({ sellerDbId: id, soldStatus: { $ne: true } });
+    // The person's unpaid bookings and wishlist go too
+    await orderCollections.deleteMany({ userId: id, transactionId: { $exists: false } });
+    await wiselistCollection.deleteMany({ userId: id });
+    await blockedCollection.updateOne({ email: String(user.email).toLowerCase() }, { $set: { email: String(user.email).toLowerCase(), blockedAt: new Date() } }, { upsert: true });
+    const result = await usersCollection.deleteMany(emailQuery(user.email));
+    res.send({ ...result, acknowledged: true });
+})
+app.post('/users/become-seller', verifyJwt, loadCaller, async (req, res) => {
+    if (!req.myIds.length) return res.status(404).send({ message: "Account not found" });
+    const result = await usersCollection.updateMany(
+        { _id: { $in: req.myIds.map(id => new ObjectId(id)) }, role: 'buyer' },
+        { $set: { role: 'seller' } }
+    );
+    res.send({ acknowledged: true, updated: result.modifiedCount });
 })
 app.put('/users', verifyJwt, verifyRole, async (req, res) => {
     if (req?.role !== 'admin') return forbidden(res);
@@ -329,9 +358,54 @@ ____________________________________________________
 */
 
 
-app.post('/allPhones', verifyJwt, verifyRole, async (req, res) => {
+const CONDITIONS = ['Almost New', 'Used - Like New', 'Used - No Other Problems', 'Used - With Some Problems'];
+const text = (v, max = 200) => (typeof v === 'string' || typeof v === 'number') ? String(v).trim().slice(0, max) : '';
+app.post('/allPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => {
     if (req?.role !== 'seller') return forbidden(res);
-    const result = await mobileCollections.insertOne(req.body);
+    const b = req.body || {};
+    const seller = await usersCollection.findOne({ _id: { $in: req.myIds.map(id => new ObjectId(id)) }, role: 'seller' });
+    if (!seller) return forbidden(res);
+    const category = ObjectId.isValid(b.categoryId) ? await mobileCategories.findOne({ _id: new ObjectId(b.categoryId) }) : null;
+    const phone = {
+        name: text(b.name, 80),
+        model: category?.name,
+        categoryId: category ? String(category._id) : '',
+        state: text(b.state, 40),
+        area: text(b.area, 80),
+        status: b.status === 'Copy' ? 'Copy' : 'Original',
+        condition: b.condition,
+        purchasedPrice: Number(b.purchasedPrice),
+        sellingPrice: Number(b.sellingPrice),
+        usingTime: Number(b.usingTime),
+        sellingReason: text(b.sellingReason, 120),
+        detailes: text(b.detailes, 2000),
+        sellerNumber: text(b.sellerNumber, 20),
+        imageURL: text(b.imageURL, 500),
+    };
+    const problems = [];
+    if (!phone.name) problems.push('phone name');
+    if (!category) problems.push('brand');
+    if (!CONDITIONS.includes(phone.condition)) problems.push('condition');
+    if (!(phone.purchasedPrice > 0 && phone.purchasedPrice <= 10000000)) problems.push('purchase price');
+    if (!(phone.sellingPrice > 0 && phone.sellingPrice <= 10000000)) problems.push('selling price');
+    if (!(Number.isInteger(phone.usingTime) && phone.usingTime >= 0 && phone.usingTime <= 240)) problems.push('months used');
+    if (!phone.state || !phone.area) problems.push('location');
+    if (!/^\+?[0-9]{8,15}$/.test(phone.sellerNumber)) problems.push('contact number');
+    if (!/^https?:\/\//.test(phone.imageURL)) problems.push('photo');
+    if (problems.length) return res.status(400).send({ message: `Please check: ${problems.join(', ')}` });
+    const now = new Date();
+    const result = await mobileCollections.insertOne({
+        ...phone,
+        // Trusted fields come from the server, never from the request
+        sellerDbId: String(seller._id),
+        sellerName: seller.name,
+        report: 0,
+        reportedBy: [],
+        soldStatus: false,
+        promoteStatus: false,
+        createdAt: now,
+        uploadDate: now.toISOString(),
+    });
     res.send(result);
 })
 // Adds sellerVerified to each phone with one query, so cards don't each fetch the seller
@@ -371,7 +445,7 @@ app.get('/allPhones', async (req, res) => {
     let query = {};
     if (neededItems === "promoteItems") query = { promoteStatus: true, soldStatus: false };
     else if (userId) query = { sellerDbId: userId };
-    else if (condition === 'report') query = { report: { $nin: ["0", null] } };
+    else if (condition === 'report') query = { report: { $gt: 0 } };
     await sendPhones(req, res, query);
 })
 // Numbers for the home page
@@ -391,21 +465,27 @@ app.get('/getAllPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => 
     const buyers = await mobileCollections.find({ sellerDbId: req.query.sellerId, soldStatus: true }).toArray();
     res.send(buyers);
 })
-app.patch('/allPhones', verifyJwt, verifyRole, async (req, res) => {
+app.patch('/allPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => {
     const id = req.query.id;
     const promot = req.query.promot;
     if (promot) {
         // Only the seller who listed the phone may promote it
-        const seller = await usersCollection.findOne({ email: req.decoded.email, role: 'seller' });
         const phone = await mobileCollections.findOne({ _id: toObjectId(promot) });
-        if (!seller || !phone || String(phone.sellerDbId) !== String(seller._id)) return forbidden(res);
+        if (req.role !== 'seller' || !phone || !req.myIds.includes(String(phone.sellerDbId))) return forbidden(res);
         if (phone.soldStatus) return res.status(400).send({ message: "Sold phones can't be promoted" });
         const result = await mobileCollections.updateOne({ _id: phone._id }, { $set: { promoteStatus: true } })
         return res.send(result);
     }
-    const findOneItem = await mobileCollections.findOne({ _id: toObjectId(id) })
-    const count = JSON.stringify((parseInt(findOneItem?.report) || 0) + 1);
-    const result = await mobileCollections.updateOne({ _id: toObjectId(id) }, { $set: { report: count } })
+    const phone = await mobileCollections.findOne({ _id: toObjectId(id) }, { projection: { sellerDbId: 1, report: 1, reportedBy: 1 } });
+    if (!phone) return res.status(404).send({ message: "Phone not found" });
+    if (req.myIds.includes(String(phone.sellerDbId))) return res.status(400).send({ message: "You can't report your own listing." });
+    const reporter = String(req.decoded.email).toLowerCase();
+    // Count each person once: only update if they haven't reported this phone before
+    const result = await mobileCollections.updateOne(
+        { _id: phone._id, reportedBy: { $ne: reporter } },
+        [{ $set: { reportedBy: { $concatArrays: [{ $ifNull: ['$reportedBy', []] }, [reporter]] }, report: { $add: [{ $convert: { input: '$report', to: 'int', onError: 0, onNull: 0 } }, 1] } } }]
+    );
+    if (result.matchedCount === 0) return res.status(409).send({ message: "You have already reported this listing." });
     res.send(result);
 })
 app.delete('/allPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => {
@@ -429,7 +509,7 @@ ____________________________________________________
 */
 
 
-app.get('/singleCategory/:id', verifyJwt, async (req, res) => {
+app.get('/singleCategory/:id', async (req, res) => {
     await sendPhones(req, res, { categoryId: req.params.id });
 })
 app.get('/singlePhone/:id', async (req, res) => {
