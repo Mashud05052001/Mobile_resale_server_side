@@ -116,6 +116,22 @@ const verifyRole = async (req, res, next) => {
 }
 const forbidden = res => res.status(403).send({ message: "forbidden access" });
 
+// Case-insensitive exact email match (Firebase lowercases emails; old records may not be)
+const emailQuery = email => ({ email: { $regex: `^${String(email || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
+// All user-record ids belonging to the caller (one person can have a password and a Google record)
+const callerIds = async req => {
+    if (!req.decoded?.email) return [];
+    const mine = await usersCollection.find(emailQuery(req.decoded.email), { projection: { _id: 1 } }).toArray();
+    return mine.map(u => String(u._id));
+};
+// Middleware: attaches req.myIds after verifyJwt
+const loadCaller = async (req, res, next) => {
+    req.myIds = await callerIds(req);
+    next();
+};
+// Fields of a seller that buyers may see on a listing
+const publicSeller = u => u && ({ _id: u._id, name: u.name, email: u.email, image: u.image, role: u.role, status: u.status });
+
 
 app.get('/', (req, res) => res.send("The mobile vend server is now running"));
 
@@ -199,8 +215,21 @@ ____________________________________________________
 
 
 app.post('/users', async (req, res) => {
-    const userInfo = req.body;
+    const userInfo = { ...req.body };
     const email = userInfo?.email;
+    if (!email) return res.status(400).send({ message: "email is required" });
+    // The caller must be signed in to Firebase as this email
+    if (firebaseApiKey) {
+        const idToken = (req.headers.authorization || '').split(' ')[1];
+        const verifiedEmail = idToken && await emailFromFirebaseToken(idToken);
+        if (!verifiedEmail || verifiedEmail !== String(email).toLowerCase()) {
+            return res.status(401).send({ message: "unauthorized access" });
+        }
+    }
+    // Only buyer or seller can be chosen; admin comes from ADMIN_EMAILS alone
+    userInfo.role = userInfo.role === 'seller' ? 'seller' : 'buyer';
+    delete userInfo.status; // "verified" is granted by an admin, never self-assigned
+    delete userInfo._id;
     const findQuery = { email: userInfo.email, joinFrom: userInfo.joinFrom }
     const isAvailable = await usersCollection.findOne(findQuery);
     if (isAvailable) {
@@ -228,10 +257,17 @@ app.get('/users', verifyJwt, verifyRole, async (req, res) => {
 
     if (id) {
         const user = await usersCollection.findOne({ _id: toObjectId(id) });
-        return res.send(user || {});
+        if (!user) return res.send({});
+        // Your own record, or any record for an admin
+        if (req.role === 'admin' || String(user.email).toLowerCase() === String(req.decoded.email).toLowerCase()) return res.send(user);
+        // Anyone logged in may see a seller's public listing details
+        if (user.role === 'seller') return res.send(publicSeller(user));
+        return forbidden(res);
     }
     if (email && joinfrom) {
-        const user = await usersCollection.findOne({ $and: [{ email: email }, { joinFrom: joinfrom }] });
+        // Only your own record (admins may look anyone up)
+        if (req.role !== 'admin' && String(email).toLowerCase() !== String(req.decoded.email).toLowerCase()) return forbidden(res);
+        const user = await usersCollection.findOne({ $and: [emailQuery(email), { joinFrom: joinfrom }] });
         if (user && adminEmails.includes(String(user.email).toLowerCase())) {
             user.role = 'admin';
         }
@@ -337,8 +373,9 @@ app.get('/stats', async (req, res) => {
     ]);
     res.send({ phones, available: phones - sold, sold, sellers, verifiedSellers, brands });
 })
-app.get('/getAllPhones', verifyJwt, verifyRole, async (req, res) => {
+app.get('/getAllPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => {
     if (req?.role !== 'seller') return forbidden(res);
+    if (!req.myIds.includes(String(req.query.sellerId))) return forbidden(res);
     const buyers = await mobileCollections.find({ sellerDbId: req.query.sellerId, soldStatus: true }).toArray();
     res.send(buyers);
 })
@@ -359,9 +396,14 @@ app.patch('/allPhones', verifyJwt, verifyRole, async (req, res) => {
     const result = await mobileCollections.updateOne({ _id: toObjectId(id) }, { $set: { report: count } })
     res.send(result);
 })
-app.delete('/allPhones', verifyJwt, verifyRole, async (req, res) => {
+app.delete('/allPhones', verifyJwt, verifyRole, loadCaller, async (req, res) => {
     const phoneId = req.query.id;
     if (!phoneId || (req?.role !== 'seller' && req?.role !== 'admin')) return forbidden(res);
+    if (req.role !== 'admin') {
+        const phone = await mobileCollections.findOne({ _id: toObjectId(phoneId) }, { projection: { sellerDbId: 1 } });
+        if (!phone) return res.status(404).send({ message: "Phone not found" });
+        if (!req.myIds.includes(String(phone.sellerDbId))) return forbidden(res);
+    }
     const result = await mobileCollections.deleteOne({ _id: toObjectId(phoneId) });
     res.send(result);
 })
@@ -390,8 +432,13 @@ ____________________________________________________
 
 ____________________________________________________
 */
-app.post('/orders', verifyJwt, async (req, res) => {
-    const orderData = req.body;
+app.post('/orders', verifyJwt, loadCaller, async (req, res) => {
+    const orderData = { ...req.body };
+    // Book only for yourself
+    if (!req.myIds.includes(String(orderData.userId))) return forbidden(res);
+    delete orderData._id;
+    delete orderData.transactionId;
+    orderData.soldStatus = false;
     const query = {
         userId: orderData?.userId,
         phoneId: orderData?.phoneId,
@@ -403,12 +450,16 @@ app.post('/orders', verifyJwt, async (req, res) => {
     const result = await orderCollections.insertOne(orderData);
     res.send(result);
 })
-app.get('/orders', verifyJwt, async (req, res) => {
+app.get('/orders', verifyJwt, loadCaller, async (req, res) => {
+    if (!req.myIds.includes(String(req.query.id))) return forbidden(res);
     const orders = await orderCollections.find({ userId: req.query.id }).toArray();
     res.send(orders);
 })
-app.delete('/orders', verifyJwt, async (req, res) => {
-    const result = await orderCollections.deleteOne({ _id: toObjectId(req.query.id) });
+app.delete('/orders', verifyJwt, loadCaller, async (req, res) => {
+    const order = await orderCollections.findOne({ _id: toObjectId(req.query.id) }, { projection: { userId: 1 } });
+    if (!order) return res.status(404).send({ message: "Order not found" });
+    if (!req.myIds.includes(String(order.userId))) return forbidden(res);
+    const result = await orderCollections.deleteOne({ _id: order._id });
     res.send(result);
 })
 
@@ -421,8 +472,11 @@ ____________________________________________________
 */
 
 
-app.post('/wiseList', verifyJwt, async (req, res) => {
-    const wiseListData = req.body;
+app.post('/wiseList', verifyJwt, loadCaller, async (req, res) => {
+    const wiseListData = { ...req.body };
+    if (!req.myIds.includes(String(wiseListData.userId))) return forbidden(res);
+    delete wiseListData._id;
+    wiseListData.soldStatus = false;
     const query = {
         userId: wiseListData?.userId,
         phoneId: wiseListData?.phoneId,
@@ -434,12 +488,16 @@ app.post('/wiseList', verifyJwt, async (req, res) => {
     const result = await wiselistCollection.insertOne(wiseListData);
     res.send(result);
 })
-app.get('/wiseList', verifyJwt, async (req, res) => {
+app.get('/wiseList', verifyJwt, loadCaller, async (req, res) => {
+    if (!req.myIds.includes(String(req.query.id))) return forbidden(res);
     const wiseListItems = await wiselistCollection.find({ userId: req.query.id }).toArray();
     res.send(wiseListItems);
 })
-app.delete('/wiseList', verifyJwt, async (req, res) => {
-    const result = await wiselistCollection.deleteOne({ _id: toObjectId(req.query.id) });
+app.delete('/wiseList', verifyJwt, loadCaller, async (req, res) => {
+    const item = await wiselistCollection.findOne({ _id: toObjectId(req.query.id) }, { projection: { userId: 1 } });
+    if (!item) return res.status(404).send({ message: "Wishlist item not found" });
+    if (!req.myIds.includes(String(item.userId))) return forbidden(res);
+    const result = await wiselistCollection.deleteOne({ _id: item._id });
     res.send(result);
 })
 
