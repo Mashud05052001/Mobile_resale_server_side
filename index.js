@@ -445,7 +445,8 @@ app.get('/allPhones', async (req, res) => {
     let query = {};
     if (neededItems === "promoteItems") query = { promoteStatus: true, soldStatus: false };
     else if (userId) query = { sellerDbId: userId };
-    else if (condition === 'report') query = { report: { $gt: 0 } };
+    // Older listings store the count as text ("1"), newer ones as a number: compare numerically
+    else if (condition === 'report') query = { $expr: { $gt: [{ $convert: { input: '$report', to: 'int', onError: 0, onNull: 0 } }, 0] } };
     await sendPhones(req, res, query);
 })
 // Numbers for the home page
