@@ -129,6 +129,18 @@ const loadCaller = async (req, res, next) => {
     req.myIds = await callerIds(req);
     next();
 };
+// Purchased = this buyer paid (has a transaction id). Unavailable = someone else bought the phone.
+// Worked out from the phone, so older orders wrongly marked "sold" are corrected too.
+const withPurchaseStatus = async items => {
+    const ids = [...new Set(items.map(i => i.phoneId).filter(id => ObjectId.isValid(id)))].map(id => new ObjectId(id));
+    const phones = new Map((await mobileCollections.find({ _id: { $in: ids } }, { projection: { soldStatus: 1, buyerId: 1 } }).toArray())
+        .map(p => [String(p._id), p]));
+    return items.map(item => {
+        const phone = phones.get(String(item.phoneId));
+        const purchased = Boolean(item.transactionId) && String(phone?.buyerId ?? item.userId) === String(item.userId);
+        return { ...item, soldStatus: purchased, unavailable: !purchased && (!phone || Boolean(phone.soldStatus)) };
+    });
+};
 // Fields of a seller that buyers may see on a listing
 const publicSeller = u => u && ({ _id: u._id, name: u.name, email: u.email, image: u.image, role: u.role, status: u.status });
 
@@ -453,7 +465,7 @@ app.post('/orders', verifyJwt, loadCaller, async (req, res) => {
 app.get('/orders', verifyJwt, loadCaller, async (req, res) => {
     if (!req.myIds.includes(String(req.query.id))) return forbidden(res);
     const orders = await orderCollections.find({ userId: req.query.id }).toArray();
-    res.send(orders);
+    res.send(await withPurchaseStatus(orders));
 })
 app.delete('/orders', verifyJwt, loadCaller, async (req, res) => {
     const order = await orderCollections.findOne({ _id: toObjectId(req.query.id) }, { projection: { userId: 1 } });
@@ -491,7 +503,7 @@ app.post('/wiseList', verifyJwt, loadCaller, async (req, res) => {
 app.get('/wiseList', verifyJwt, loadCaller, async (req, res) => {
     if (!req.myIds.includes(String(req.query.id))) return forbidden(res);
     const wiseListItems = await wiselistCollection.find({ userId: req.query.id }).toArray();
-    res.send(wiseListItems);
+    res.send(await withPurchaseStatus(wiseListItems));
 })
 app.delete('/wiseList', verifyJwt, loadCaller, async (req, res) => {
     const item = await wiselistCollection.findOne({ _id: toObjectId(req.query.id) }, { projection: { userId: 1 } });
@@ -511,9 +523,11 @@ ____________________________________________________
 ____________________________________________________
 */
 
-app.post('/create-payment-intent', async (req, res) => {
-    const order = req.body;
-    const amount = Math.round(Number(order.price) * 100);
+app.post('/create-payment-intent', verifyJwt, async (req, res) => {
+    const phone = await mobileCollections.findOne({ _id: toObjectId(req.body?.phoneId) }, { projection: { sellingPrice: 1, soldStatus: 1 } });
+    if (!phone) return res.status(404).send({ message: "Phone not found" });
+    if (phone.soldStatus) return res.status(409).send({ message: "Sorry, this phone has already been sold." });
+    const amount = Math.round(Number(phone.sellingPrice) * 100);
     if (!amount || amount <= 0) {
         return res.status(400).send({ message: "Invalid price" });
     }
@@ -530,36 +544,63 @@ app.post('/create-payment-intent', async (req, res) => {
     res.send({ clientSecret: paymentIntent.client_secret, });
 })
 
-app.post('/payments', verifyJwt, async (req, res) => {
-    const payment = req.body;
-    const transactionId = payment?.transactionId;
-    const wiseList = req.query.wiseList;
-    if (wiseList === 'true') {
-        const newOrder = {
-            userName: payment?.buyerName, userEmail: payment?.buyerEmail, userId: payment?.buyerId, price: payment?.amount, phone: payment?.phoneName,
-            phoneId: payment?.phoneId, soldStatus: true, transactionId: transactionId
+app.post('/payments', verifyJwt, loadCaller, async (req, res) => {
+    const { phoneId, transactionId } = req.body || {};
+    const fromWishList = req.query.wiseList === 'true';
+    // #8 the buyer is whoever is logged in, not whoever the request names
+    const buyer = await usersCollection.findOne({ _id: { $in: req.myIds.map(id => new ObjectId(id)) } });
+    if (!buyer) return forbidden(res);
+    const buyerId = String(buyer._id);
+    if (!transactionId) return res.status(400).send({ message: "transactionId is required" });
+
+    const phone = await mobileCollections.findOne({ _id: toObjectId(phoneId) });
+    if (!phone) return res.status(404).send({ message: "Phone not found" });
+    if (req.myIds.includes(String(phone.sellerDbId))) return res.status(400).send({ message: "You can't buy your own phone." });
+
+    // The buyer must have booked it, or saved it to their wishlist
+    const source = fromWishList
+        ? await wiselistCollection.findOne({ phoneId: String(phone._id), userId: { $in: req.myIds } })
+        : await orderCollections.findOne({ phoneId: String(phone._id), userId: { $in: req.myIds } });
+    if (!source) return res.status(400).send({ message: fromWishList ? "This phone isn't in your wishlist." : "Book this phone before paying for it." });
+
+    const amount = Number(phone.sellingPrice);
+    // With real Stripe, confirm the charge actually happened, for this amount
+    if (paymentMode !== 'demo') {
+        const intent = await stripe.paymentIntents.retrieve(transactionId).catch(() => null);
+        if (!intent || intent.status !== 'succeeded' || intent.amount !== Math.round(amount * 100)) {
+            return res.status(402).send({ message: "Payment could not be verified." });
         }
-        await wiselistCollection.deleteMany({ phoneId: payment?.phoneId });
-        await orderCollections.insertOne(newOrder);
+    }
+
+    // #6 mark the phone sold only if nobody bought it first (one atomic update, so two payments can't both win)
+    const sale = await mobileCollections.updateOne(
+        { _id: phone._id, soldStatus: { $ne: true } },
+        { $set: { soldStatus: true, buyerId, buyerName: buyer.name, buyerEmail: buyer.email, soldAt: new Date() } }
+    );
+    if (sale.modifiedCount !== 1) return res.status(409).send({ message: "Sorry, this phone has already been sold." });
+
+    // #7 only this buyer's booking becomes "Purchased"; other buyers' bookings show as unavailable
+    if (fromWishList) {
+        await wiselistCollection.deleteMany({ phoneId: String(phone._id), userId: { $in: req.myIds } });
+        const existing = await orderCollections.findOne({ phoneId: String(phone._id), userId: { $in: req.myIds } });
+        if (existing) {
+            await orderCollections.updateOne({ _id: existing._id }, { $set: { soldStatus: true, transactionId } });
+        } else {
+            await orderCollections.insertOne({
+                userName: buyer.name, userEmail: buyer.email, userId: buyerId, price: phone.sellingPrice, phone: phone.name,
+                phoneId: String(phone._id), sellerId: phone.sellerDbId, soldStatus: true, transactionId,
+            });
+        }
     }
     else {
-        await orderCollections.updateMany({ phoneId: payment?.phoneId }, { $set: { soldStatus: true } });
-        await orderCollections.updateOne(
-            { userId: payment?.buyerId, phoneId: payment?.phoneId },
-            { $set: { transactionId: transactionId } }
-        );
+        await orderCollections.updateOne({ _id: source._id }, { $set: { soldStatus: true, transactionId } });
     }
 
-    await mobileCollections.updateOne({ _id: toObjectId(payment?.phoneId) }, {
-        $set: {
-            soldStatus: true,
-            buyerId: payment?.buyerId,
-            buyerName: payment?.buyerName,
-            buyerEmail: payment?.buyerEmail,
-        }
+    const result = await paymentCollection.insertOne({
+        transactionId, amount, phoneId: String(phone._id), phoneName: phone.name,
+        buyerId, buyerName: buyer.name, buyerEmail: buyer.email, sellerId: phone.sellerDbId,
+        mode: paymentMode, paidAt: new Date(),
     });
-
-    const result = await paymentCollection.insertOne(payment);
     res.send(result);
 })
 
